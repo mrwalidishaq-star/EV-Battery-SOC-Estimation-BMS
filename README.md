@@ -6,6 +6,8 @@ This repository contains an industrial proof of concept for a next-generation Ba
 
 The objective is to provide highly accurate, real-time SOC estimation that is mathematically robust against high-frequency sensor noise (EMI), sudden transient load anomalies, and long-term capacity fade (SOH degradation).
 
+🚀 **Live Interactive Demo:** [Click here to launch the BMS Virtual Sensor](http://localhost:8501/)
+
 ---
 
 ## ⚙️ Core Architecture & Methodology
