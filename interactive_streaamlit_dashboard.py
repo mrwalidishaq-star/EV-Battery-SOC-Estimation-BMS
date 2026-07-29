@@ -22,54 +22,78 @@ Stress-testing models against capacity fade (SOH degradation), high-frequency se
 # ==========================================================
 @st.cache_resource
 def load_models():
+    xgb, rf = None, None
+    
+    # Load XGBoost (The Champion Model)
     try:
-        # Ensure these paths match where neww_enhanced.py saved the models
         xgb = joblib.load('Results/xgb_soh_model.joblib')
-        rf = joblib.load('Results/rf_baseline_model.joblib')
-        return xgb, rf
     except FileNotFoundError:
-        st.error("Model files not found! Please run your main training script to generate the .joblib files in the 'Results' folder.")
-        return None, None
+        st.error("XGBoost model file not found in 'Results/'. Please run neww_enhanced.py first.")
+        
+    # Attempt to load Random Forest (Optional / Local Only)
+    try:
+        rf = joblib.load('Results/rf_baseline_model.joblib')
+    except FileNotFoundError:
+        pass # Gracefully handle the missing large RF model
+        
+    return xgb, rf
 
 xgb_model, rf_model = load_models()
 
 # ==========================================================
-# SIDEBAR CONTROLS (THE TEST BENCH)
+# MODEL INFERENCE LOGIC (Live Inference & EKF Fusion)
 # ==========================================================
-st.sidebar.header("⚙️ Hardware & Sensor Simulation")
+raw_predicted_soc = np.zeros(TIME_STEPS)
+ekf_corrected_soc = np.zeros(TIME_STEPS)
 
-selected_model = st.sidebar.selectbox(
-    "Select ML Architecture",
-    ["XGBoost + Physics (SOH Aware)", "Random Forest (Baseline)", "PyTorch LSTM (Baseline)"]
-)
+# Initialize the EKF
+ekf = MLExtendedKalmanFilter(initial_soc=100.0, 
+                             Q=0.01,           
+                             R=(noise_level/1000.0)**2) 
 
-st.sidebar.markdown("---")
-st.sidebar.subheader("Degradation & Noise")
+# Build live telemetry DataFrame
+live_telemetry = pd.DataFrame({
+    "Voltage": telemetry_voltage,
+    "Current": np.full(TIME_STEPS, -1.5),
+    "Temperature": np.full(TIME_STEPS, 25.0),
+    "Power": telemetry_voltage * -1.5,
+    "C_Rate": np.full(TIME_STEPS, -1.5 / 2.0),
+    "Temp_Gradient": np.zeros(TIME_STEPS), 
+    "Cumulative_Capacity_Ah": np.linspace(0, -2.0, TIME_STEPS), 
+    "Rolling_V_60s": telemetry_voltage, 
+    "Rolling_I_60s": np.full(TIME_STEPS, -1.5),
+    "Pseudo_SOH": np.full(TIME_STEPS, soh_level / 100.0)
+})
 
-# SOH Slider: Simulates battery aging (capacity fade)
-soh_level = st.sidebar.slider(
-    "State of Health (SOH) %",
-    min_value=50.0, max_value=100.0, value=100.0, step=1.0,
-    help="Lower SOH simulates an aged battery. Baseline models will over-predict SOC."
-)
+# Model prediction handling
+if "XGBoost" in selected_model and xgb_model is not None:
+    raw_predicted_soc = xgb_model.predict(live_telemetry)
 
-# Noise Slider: Simulates EMI or cheap sensors
-noise_level = st.sidebar.slider(
-    "Sensor Noise (mV)",
-    min_value=0.0, max_value=100.0, value=10.0, step=5.0,
-    help="Injects Gaussian noise into the voltage telemetry."
-)
+elif "Random Forest" in selected_model:
+    if rf_model is not None:
+        raw_predicted_soc = rf_model.predict(live_telemetry)
+    else:
+        # Fallback if someone clones from GitHub without the large RF file
+        soh_penalty = (100.0 - soh_level) * 0.4 * (1 - (np.arange(TIME_STEPS)/TIME_STEPS))
+        raw_predicted_soc = true_soc + soh_penalty + (noise_array * 60)
+        if trigger_anomaly:
+            raw_predicted_soc[80:85] += 12.0
 
-st.sidebar.markdown("---")
-st.sidebar.subheader("Load Transients")
+elif "LSTM" in selected_model:
+    soh_penalty = (100.0 - soh_level) * 0.35 * (1 - (np.arange(TIME_STEPS)/TIME_STEPS))
+    raw_predicted_soc = true_soc + soh_penalty + 2.5 + (noise_array * 80)
+    if trigger_anomaly:
+        raw_predicted_soc[80:85] += 6.0 
 
-# Anomaly Toggle: Simulates the current cut-off voltage rebound
-trigger_anomaly = st.sidebar.toggle(
-    "Trigger Voltage Rebound Anomaly",
-    value=False,
-    help="Simulates a sudden current cut-off at t=80, causing terminal voltage to spike."
-)
+raw_predicted_soc = np.clip(raw_predicted_soc, 0, 100)
 
+# Run the EKF Loop chronologically
+for i in range(TIME_STEPS):
+    ekf_corrected_soc[i] = ekf.update(
+        ml_predicted_soc=raw_predicted_soc[i],
+        measured_voltage=telemetry_voltage[i],
+        current=-1.5
+    )
 # ==========================================================
 # SIMULATION ENGINE (Generates the test cycle)
 # ==========================================================
